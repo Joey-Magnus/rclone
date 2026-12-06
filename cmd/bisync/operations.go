@@ -158,24 +158,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 					fs.Log(nil, Color(terminal.GreenFg, "No need to gracefully shutdown during --resync (just run it again.)"))
 				} else {
 					fs.Log(nil, Color(terminal.YellowFg, "Attempting to gracefully shutdown. (Send exit signal again for immediate un-graceful shutdown.)"))
-					b.InGracefulShutdown = true
-					if b.SyncCI != nil {
-						fs.Infoc(nil, Color(terminal.YellowFg, "Telling Sync to wrap up early."))
-						b.SyncCI.MaxTransfer = 1
-						b.SyncCI.MaxDuration = fs.Duration(1 * time.Second)
-						b.SyncCI.CutoffMode = fs.CutoffModeSoft
-						gracePeriod := 30 * time.Second // TODO: flag to customize this?
-						if !waitFor("Canceling Sync if not done in", gracePeriod, func() bool { return b.CleanupCompleted }) {
-							fs.Log(nil, Color(terminal.YellowFg, "Canceling sync and cleaning up"))
-							b.CancelSync()
-							waitFor("Aborting Bisync if not done in", 60*time.Second, func() bool { return b.CleanupCompleted })
-						}
-					} else {
-						// we haven't started to sync yet, so we're good.
-						// no need to worry about the listing files, as we haven't overwritten them yet.
-						b.CleanupCompleted = true
-						fs.Log(nil, Color(terminal.GreenFg, "Graceful shutdown completed successfully."))
-					}
+					b.gracefulShutdown(nil)
 				}
 				if !b.CleanupCompleted {
 					if !b.opt.Resync {
@@ -192,8 +175,23 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 	fnHandle := atexit.Register(finalise)
 	defer atexit.Unregister(fnHandle)
 
+	// Run on a context which isn't cancelled with ctx so that a cancelled
+	// rc job can shut down gracefully like SIGINT.
+	runCtx, cancelRun := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRun()
+	stopWatch := context.AfterFunc(ctx, func() {
+		if b.opt.Resync {
+			fs.Log(nil, Color(terminal.YellowFg, "Bisync cancelled during --resync (just run it again.)"))
+			cancelRun()
+			return
+		}
+		fs.Log(nil, Color(terminal.YellowFg, "Bisync cancelled: attempting to gracefully shutdown."))
+		b.gracefulShutdown(cancelRun)
+	})
+	defer stopWatch()
+
 	// run bisync
-	err = b.runLocked(ctx)
+	err = b.runLocked(runCtx)
 
 	removeLockErr := b.removeLockFile()
 	if err == nil {
@@ -202,7 +200,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 
 	b.CleanupCompleted = true
 	if b.InGracefulShutdown {
-		if err == context.Canceled || err == accounting.ErrorMaxTransferLimitReachedGraceful {
+		if errors.Is(err, context.Canceled) || errors.Is(err, accounting.ErrorMaxTransferLimitReachedGraceful) {
 			err = nil
 			b.critical = false
 		}
@@ -661,6 +659,34 @@ func (b *bisyncRun) debugFn(nametocheck string, fn func()) {
 }
 
 // waitFor runs fn() until it returns true or the timeout expires
+// gracefulShutdown asks a running sync to wrap up early so the listings
+// can be saved, cancelling it if it doesn't finish in time. If no sync
+// has started, cancelRun (if not nil) stops the run instead.
+func (b *bisyncRun) gracefulShutdown(cancelRun context.CancelFunc) {
+	b.InGracefulShutdown = true
+	if b.SyncCI != nil {
+		fs.Infoc(nil, Color(terminal.YellowFg, "Telling Sync to wrap up early."))
+		b.SyncCI.MaxTransfer = 1
+		b.SyncCI.MaxDuration = fs.Duration(1 * time.Second)
+		b.SyncCI.CutoffMode = fs.CutoffModeSoft
+		gracePeriod := 30 * time.Second // TODO: flag to customize this?
+		if !waitFor("Canceling Sync if not done in", gracePeriod, func() bool { return b.CleanupCompleted }) {
+			fs.Log(nil, Color(terminal.YellowFg, "Canceling sync and cleaning up"))
+			b.CancelSync()
+			waitFor("Aborting Bisync if not done in", 60*time.Second, func() bool { return b.CleanupCompleted })
+		}
+	} else {
+		// we haven't started to sync yet, so we're good.
+		// no need to worry about the listing files, as we haven't overwritten them yet.
+		if cancelRun != nil {
+			cancelRun()
+		} else {
+			b.CleanupCompleted = true
+		}
+		fs.Log(nil, Color(terminal.GreenFg, "Graceful shutdown completed successfully."))
+	}
+}
+
 func waitFor(msg string, totalWait time.Duration, fn func() bool) (ok bool) {
 	const individualWait = 1 * time.Second
 	for i := range int(totalWait / individualWait) {
