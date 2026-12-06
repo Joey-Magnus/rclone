@@ -43,6 +43,18 @@ func RcHelp() string {
 - dryRun - (bool) dry-run mode
 - maxDelete - (int) Safety check on maximum percentage of deleted files allowed. If exceeded, the bisync run will abort. (default: {MAXDELETE}%)
 `+GenerateParams()+`
+Note that a resyncMode other than "none" implies resync, even if resync
+is not set.
+
+Returns:
+
+- output - (string) the log output of the run
+- needsResync - (bool) the run aborted and needs a resync to recover
+- retryable - (bool) the run aborted but can be retried without resync
+- copied1to2 - (int) number of files queued for copying from path1 to path2
+- copied2to1 - (int) number of files queued for copying from path2 to path1
+- session, workDir, basePath, listing1, listing2, logFile - (string) details of the session
+
 See [bisync command help](https://rclone.org/commands/rclone_bisync/)
 and [full bisync description](https://rclone.org/bisync/)
 for more information.

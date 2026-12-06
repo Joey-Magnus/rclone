@@ -173,8 +173,9 @@ func rcBisync(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 		return nil, err
 	}
 
+	var result Result
 	output := bilib.CaptureOutput(func() {
-		err = Bisync(octx, fs1, fs2, opt)
+		result, err = BisyncWithResult(octx, fs1, fs2, opt)
 	})
 
 	workDir, _ := filepath.Abs(DefaultWorkdir)
@@ -185,13 +186,17 @@ func rcBisync(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 
 	_, _ = log.Writer().Write(output)
 	return rc.Params{
-		"output":   string(output),
-		"session":  bilib.SessionName(fs1, fs2),
-		"workDir":  workDir,
-		"basePath": basePath,
-		"listing1": basePath + ".path1.lst",
-		"listing2": basePath + ".path2.lst",
-		"logFile":  fslog.Opt.File,
+		"needsResync": result.NeedsResync,
+		"retryable":   result.Retryable,
+		"copied1to2":  result.Copied1to2,
+		"copied2to1":  result.Copied2to1,
+		"output":      string(output),
+		"session":     bilib.SessionName(fs1, fs2),
+		"workDir":     workDir,
+		"basePath":    basePath,
+		"listing1":    basePath + ".path1.lst",
+		"listing2":    basePath + ".path2.lst",
+		"logFile":     fslog.Opt.File,
 	}, err
 }
 

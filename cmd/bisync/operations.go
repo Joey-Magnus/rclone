@@ -45,6 +45,7 @@ type bisyncRun struct {
 	octx                 context.Context
 	fctx                 context.Context
 	InGracefulShutdown   bool
+	result               Result
 	CleanupCompleted     bool
 	SyncCI               *fs.ConfigInfo
 	CancelSync           context.CancelFunc
@@ -69,15 +70,30 @@ type queues struct {
 	deletedonboth bilib.Names
 }
 
+// Result summarises a bisync run for programmatic callers such as the rc API.
+type Result struct {
+	NeedsResync bool // aborted with a critical error: --resync is needed to recover
+	Retryable   bool // aborted, but can be retried without --resync (--resilient)
+	Copied1to2  int  // number of files queued for copying from Path1 to Path2
+	Copied2to1  int  // number of files queued for copying from Path2 to Path1
+}
+
 // Bisync handles lock file, performs bisync run and checks exit status
 func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
+	_, err = BisyncWithResult(ctx, fs1, fs2, optArg)
+	return err
+}
+
+// BisyncWithResult is like Bisync but also returns a summary of the run.
+func BisyncWithResult(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (result Result, err error) {
+	var b *bisyncRun
 	opt := *optArg // ensure that input is never changed
 	// applyContext changes the config, so give it a copy
 	ctx, _ = fs.AddConfig(ctx)
 	if err = opt.applyContext(ctx); err != nil {
-		return err
+		return b.resultOrEmpty(), err
 	}
-	b := &bisyncRun{
+	b = &bisyncRun{
 		fs1:       fs1,
 		fs2:       fs2,
 		opt:       &opt,
@@ -94,11 +110,11 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 	opt.OrigBackupDir = ci.BackupDir
 	if opt.MaxDeleteRenamesAware {
 		if !ci.TrackRenames {
-			return errors.New("--max-delete-renames-aware requires --track-renames")
+			return b.resultOrEmpty(), errors.New("--max-delete-renames-aware requires --track-renames")
 		}
 		b.trackRenamesStrategy, err = trackrenames.ParseStrategy(ci.TrackRenamesStrategy)
 		if err != nil {
-			return err
+			return b.resultOrEmpty(), err
 		}
 	}
 
@@ -110,21 +126,21 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 
 	err = b.setCompareDefaults(ctx)
 	if err != nil {
-		return err
+		return b.resultOrEmpty(), err
 	}
 
 	b.setResyncDefaults()
 
 	err = b.setResolveDefaults()
 	if err != nil {
-		return err
+		return b.resultOrEmpty(), err
 	}
 
 	if b.workDir, err = filepath.Abs(opt.Workdir); err != nil {
-		return fmt.Errorf("failed to make workdir absolute: %w", err)
+		return b.resultOrEmpty(), fmt.Errorf("failed to make workdir absolute: %w", err)
 	}
 	if err = os.MkdirAll(b.workDir, os.ModePerm); err != nil {
-		return fmt.Errorf("failed to create workdir: %w", err)
+		return b.resultOrEmpty(), fmt.Errorf("failed to create workdir: %w", err)
 	}
 
 	// Produce a unique name for the sync operation
@@ -137,13 +153,13 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 
 	err = b.checkSyntax()
 	if err != nil {
-		return err
+		return b.resultOrEmpty(), err
 	}
 
 	// Handle lock file
 	err = b.setLockFile()
 	if err != nil {
-		return err
+		return b.resultOrEmpty(), err
 	}
 
 	b.queueOpt.logger = operations.NewLoggerOpt()
@@ -213,6 +229,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 
 	if b.critical {
 		if b.retryable && b.opt.Resilient && !b.opt.Resync {
+			b.result.Retryable = true
 			fs.Errorf(nil, Color(terminal.RedFg, "Bisync critical error: %v"), err)
 			fs.Error(nil, Color(terminal.YellowFg, "Bisync aborted. Error is retryable without --resync due to --resilient mode."))
 		} else {
@@ -223,9 +240,10 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 				_ = os.Rename(b.listing2, b.listing2+"-err")
 			}
 			fs.Errorf(nil, Color(terminal.RedFg, "Bisync critical error: %v"), err)
+			b.result.NeedsResync = true
 			fs.Error(nil, Color(terminal.RedFg, "Bisync aborted. Must run --resync to recover."))
 		}
-		return ErrBisyncAborted
+		return b.resultOrEmpty(), ErrBisyncAborted
 	}
 	if b.abort && !b.InGracefulShutdown {
 		fs.Log(nil, Color(terminal.RedFg, "Bisync aborted. Please try again."))
@@ -233,7 +251,7 @@ func Bisync(ctx context.Context, fs1, fs2 fs.Fs, optArg *Options) (err error) {
 	if err == nil {
 		fs.Infoc(nil, Color(terminal.GreenFg, "Bisync successful"))
 	}
-	return err
+	return b.resultOrEmpty(), err
 }
 
 // runLocked performs a full bisync run
@@ -408,6 +426,7 @@ func (b *bisyncRun) runLocked(octx context.Context) (err error) {
 	} else {
 		fs.Infof(nil, "Applying changes")
 		results2to1, results1to2, queues, err = b.applyDeltas(octx, ds1, ds2)
+		b.result.Copied1to2, b.result.Copied2to1 = len(queues.copy1to2), len(queues.copy2to1)
 		if err != nil {
 			if b.InGracefulShutdown && (err == context.Canceled || err == accounting.ErrorMaxTransferLimitReachedGraceful || strings.Contains(err.Error(), "context canceled")) {
 				fs.Infof(nil, "Ignoring sync error due to Graceful Shutdown: %v", err)
@@ -661,6 +680,14 @@ func (b *bisyncRun) debugFn(nametocheck string, fn func()) {
 }
 
 // waitFor runs fn() until it returns true or the timeout expires
+// resultOrEmpty returns the run summary, safe to call before b is set up.
+func (b *bisyncRun) resultOrEmpty() Result {
+	if b == nil {
+		return Result{}
+	}
+	return b.result
+}
+
 func waitFor(msg string, totalWait time.Duration, fn func() bool) (ok bool) {
 	const individualWait = 1 * time.Second
 	for i := range int(totalWait / individualWait) {
