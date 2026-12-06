@@ -407,3 +407,17 @@ func TestHandleFormatFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestAddOutputRemovable(t *testing.T) {
+	var a, b []string
+	removeA := Handler.AddOutputRemovable(false, func(_ slog.Level, text string) { a = append(a, text) })
+	removeB := Handler.AddOutputRemovable(false, func(_ slog.Level, text string) { b = append(b, text) })
+	fs.Errorf(nil, "one")
+	removeA()
+	fs.Errorf(nil, "two")
+	removeB()
+	fs.Errorf(nil, "three")
+	assert.Len(t, a, 1)
+	assert.Len(t, b, 2, "removing A must not remove B")
+	assert.Contains(t, b[1], "two")
+}

@@ -5,7 +5,6 @@ import (
 	"context"
 	_ "embed"
 	"errors"
-	"log"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -173,7 +172,7 @@ func rcBisync(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 		return nil, err
 	}
 
-	output := bilib.CaptureOutput(func() {
+	output := bilib.TeeOutput(func() {
 		err = Bisync(octx, fs1, fs2, opt)
 	})
 
@@ -183,7 +182,6 @@ func rcBisync(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	}
 	basePath := bilib.BasePath(ctx, workDir, fs1, fs2)
 
-	_, _ = log.Writer().Write(output)
 	return rc.Params{
 		"output":   string(output),
 		"session":  bilib.SessionName(fs1, fs2),

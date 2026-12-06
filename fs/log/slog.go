@@ -141,6 +141,7 @@ type OutputHandler struct {
 	mu          sync.Mutex
 	output      []outputFn    // log to writer if empty or the last item
 	outputExtra []outputExtra // log to all these additional places
+	extraID     int           // last id given to an outputExtra
 	format      logFormat     // protected by mu
 	jsonBuf     bytes.Buffer
 	jsonHandler *slog.JSONHandler
@@ -150,6 +151,7 @@ type OutputHandler struct {
 type outputExtra struct {
 	json   bool
 	output outputFn
+	id     int
 }
 
 // Define the type of the override logger
@@ -220,6 +222,30 @@ func (h *OutputHandler) AddOutput(json bool, fn outputFn) {
 		json:   json,
 		output: fn,
 	})
+}
+
+// AddOutputRemovable is like AddOutput but returns a function which
+// removes this destination again. Unlike SetOutput/ResetOutput it does
+// not divert the normal log output, so it is safe to use from several
+// goroutines at once (e.g. concurrent rc jobs).
+func (h *OutputHandler) AddOutputRemovable(json bool, fn outputFn) (remove func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.extraID++
+	id := h.extraID
+	h.outputExtra = append(h.outputExtra, outputExtra{json: json, output: fn, id: id})
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		// Handle may be using the old slice outside the lock
+		kept := make([]outputExtra, 0, len(h.outputExtra))
+		for _, out := range h.outputExtra {
+			if out.id != id {
+				kept = append(kept, out)
+			}
+		}
+		h.outputExtra = kept
+	}
 }
 
 // SetLevel sets a new log level, returning the old one.
